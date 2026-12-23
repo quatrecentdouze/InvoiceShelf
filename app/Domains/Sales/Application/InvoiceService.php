@@ -24,6 +24,7 @@ use App\Support\MoneyConversion;
 use App\Support\PublicToken;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\View;
 use Illuminate\Validation\ValidationException;
 use Throwable;
@@ -58,39 +59,43 @@ class InvoiceService implements InvoicePdfDataProvider
         ?array $taxes = null,
         ?iterable $customFields = null,
     ): Invoice {
-        $invoice = Invoice::create($attributes);
+        $invoice = DB::transaction(function () use ($attributes, $items, $taxes, $customFields): Invoice {
+            $invoice = Invoice::create($attributes);
 
-        $serial = (new SerialNumberService)
-            ->setCompany($invoice->company_id)
-            ->setCustomer($invoice->customer_id)
-            ->setSequenceScope(['type' => Invoice::TYPE_INVOICE])
-            ->setModel($invoice)
-            ->setNextNumbers();
+            $serial = (new SerialNumberService)
+                ->setCompany($invoice->company_id)
+                ->setCustomer($invoice->customer_id)
+                ->setSequenceScope(['type' => Invoice::TYPE_INVOICE])
+                ->setModel($invoice)
+                ->setNextNumbers();
 
-        // Both sequences fall out of the same resolution pass. The visible
-        // number itself is rendered client-side and arrived with the payload.
-        $invoice->fill([
-            'sequence_number' => $serial->nextSequenceNumber,
-            'customer_sequence_number' => $serial->nextCustomerSequenceNumber,
-        ]);
-        $invoice->unique_hash = PublicToken::make();
-        $invoice->save();
+            // Both sequences fall out of the same resolution pass. The visible
+            // number itself is rendered client-side and arrived with the payload.
+            $invoice->fill([
+                'sequence_number' => $serial->nextSequenceNumber,
+                'customer_sequence_number' => $serial->nextCustomerSequenceNumber,
+            ]);
+            $invoice->unique_hash = PublicToken::make();
+            $invoice->save();
 
-        $this->documentItemService->createItems($invoice, $items);
+            $this->documentItemService->createItems($invoice, $items);
 
-        $companyCurrency = CompanySetting::getSetting('currency', $invoice->company_id);
+            $companyCurrency = CompanySetting::getSetting('currency', $invoice->company_id);
 
-        if ((string) $attributes['currency_id'] !== $companyCurrency) {
-            $this->exchangeRateRecorder->record($invoice);
-        }
+            if ((string) $attributes['currency_id'] !== $companyCurrency) {
+                $this->exchangeRateRecorder->record($invoice);
+            }
 
-        if ($taxes) {
-            $this->documentItemService->createTaxes($invoice, $taxes);
-        }
+            if ($taxes) {
+                $this->documentItemService->createTaxes($invoice, $taxes);
+            }
 
-        if ($customFields) {
-            $this->customFieldValueWriter->attach($invoice, $customFields);
-        }
+            if ($customFields) {
+                $this->customFieldValueWriter->attach($invoice, $customFields);
+            }
+
+            return $invoice;
+        });
 
         return Invoice::with(self::DETAIL_RELATIONS)->findOrFail($invoice->id);
     }
@@ -139,39 +144,41 @@ class InvoiceService implements InvoicePdfDataProvider
         $attributes['base_due_amount'] = MoneyConversion::toBaseMinor($attributes['due_amount'], $attributes['exchange_rate']);
         $attributes['customer_sequence_number'] = $serial->nextCustomerSequenceNumber;
 
-        $invoice->update($attributes);
+        DB::transaction(function () use ($invoice, $attributes, $items, $taxes, $customFields): void {
+            $invoice->update($attributes);
 
-        $statusData = $invoice->getInvoiceStatusByAmount($attributes['due_amount']);
-        if (! empty($statusData)) {
-            $invoice->update($statusData);
-        }
-
-        $companyCurrency = CompanySetting::getSetting('currency', $invoice->company_id);
-
-        if ((string) $attributes['currency_id'] !== $companyCurrency) {
-            $this->exchangeRateRecorder->record($invoice);
-        }
-
-        // Answers to item-level custom fields have no cascade of their own,
-        // so they are cleared row by row before the items are replaced.
-        foreach ($invoice->items as $lineItem) {
-            foreach ($lineItem->fields()->get() as $answer) {
-                $answer->delete();
+            $statusData = $invoice->getInvoiceStatusByAmount($attributes['due_amount']);
+            if (! empty($statusData)) {
+                $invoice->update($statusData);
             }
-        }
 
-        $invoice->items()->delete();
-        $invoice->taxes()->delete();
+            $companyCurrency = CompanySetting::getSetting('currency', $invoice->company_id);
 
-        $this->documentItemService->createItems($invoice, $items);
+            if ((string) $attributes['currency_id'] !== $companyCurrency) {
+                $this->exchangeRateRecorder->record($invoice);
+            }
 
-        if ($taxes) {
-            $this->documentItemService->createTaxes($invoice, $taxes);
-        }
+            // Answers to item-level custom fields have no cascade of their own,
+            // so they are cleared row by row before the items are replaced.
+            foreach ($invoice->items as $lineItem) {
+                foreach ($lineItem->fields()->get() as $answer) {
+                    $answer->delete();
+                }
+            }
 
-        if ($customFields) {
-            $this->customFieldValueWriter->update($invoice, $customFields);
-        }
+            $invoice->items()->delete();
+            $invoice->taxes()->delete();
+
+            $this->documentItemService->createItems($invoice, $items);
+
+            if ($taxes) {
+                $this->documentItemService->createTaxes($invoice, $taxes);
+            }
+
+            if ($customFields) {
+                $this->customFieldValueWriter->update($invoice, $customFields);
+            }
+        });
 
         return Invoice::with(self::DETAIL_RELATIONS)->findOrFail($invoice->id);
     }
