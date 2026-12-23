@@ -105,6 +105,15 @@ if [ "$(id -u)" = "0" ]; then
     chown -R www-data:www-data storage bootstrap/cache
 fi
 
+# `optimize` rewrites these at the end of every start, and a power loss shortly
+# after can leave them empty. Laravel loads them before it runs any command, so
+# config:clear would fail on the very file it is meant to delete, and so would
+# every start after it. Delete them here, before the first artisan call.
+echo "**** Clearing cached config ****"
+if [ -w bootstrap/cache ]; then
+    rm -f bootstrap/cache/config.php bootstrap/cache/events.php bootstrap/cache/routes-v7.php
+fi
+
 # .env is rebuilt from .env.example whenever the container is recreated, and
 # .env.example used to carry a key. Every install without an APP_KEY of its
 # own therefore ran on the same public key. A key is now generated once and
@@ -155,10 +164,7 @@ elif [ -z "$APP_KEY" ]; then
     fi
 fi
 
-echo "**** Clearing cached config ****"
-if [ -w bootstrap/cache ]; then
-    ./artisan config:clear 2>/dev/null || true
-fi
+echo "**** Clearing application cache ****"
 ./artisan cache:clear 2>/dev/null || true
 
 # The image carries the link; this repairs it on a writable root, where a
